@@ -1,4 +1,3 @@
-
 // 部署完成后在网址后面加上这个，获取自建节点和机场聚合节点，/?token=auto或/auto或
 
 let mytoken = 'auto';
@@ -102,7 +101,15 @@ export default {
 					订阅格式 = 'quanx';
 				} else if (userAgent.includes('loon') || url.searchParams.has('loon')) {
 					订阅格式 = 'loon';
-				} else if (userAgent.includes('clash') || userAgent.includes('meta') || userAgent.includes('mihomo') || url.searchParams.has('clash')) {
+				} else if (
+					userAgent.includes('clash') ||
+					userAgent.includes('meta') ||
+					userAgent.includes('mihomo') ||
+					userAgent.includes('sparkle') || // [今日修改 2026-12-13] 识别 Sparkle 客户端 UA
+					url.searchParams.has('clash') ||
+					url.searchParams.has('mihomo') || // [今日修改 2026-12-13] 支持 ?mihomo 参数
+					url.searchParams.has('sparkle') // [今日修改 2026-12-13] 支持 ?sparkle 参数
+				) {
 					订阅格式 = 'clash';
 				}
 			}
@@ -114,7 +121,8 @@ export default {
 
 			let 追加UA = 'v2rayn';
 			if (url.searchParams.has('b64') || url.searchParams.has('base64')) 订阅格式 = 'base64';
-			else if (url.searchParams.has('clash')) 追加UA = 'clash';
+			// [今日修改 2026-12-13] clash / mihomo / sparkle 统一追加 clash UA
+			else if (url.searchParams.has('clash') || url.searchParams.has('mihomo') || url.searchParams.has('sparkle')) 追加UA = 'clash';
 			else if (url.searchParams.has('singbox')) 追加UA = 'singbox';
 			else if (url.searchParams.has('surge')) 追加UA = 'surge';
 			else if (url.searchParams.has('quanx')) 追加UA = 'Quantumult%20X';
@@ -152,6 +160,14 @@ export default {
 			const uniqueLines = new Set(text.split('\n'));
 			const result = [...uniqueLines].join('\n');
 			//console.log(result);
+
+			// [今日修改 2026-12-13] 提取所有 hysteria2 / hy2 节点，供 Clash / Mihomo / Sparkle 使用
+			const hy2Nodes = result
+				.split('\n')
+				.map(line => line.trim())
+				.filter(line => /^(hysteria2|hy2):\/\//i.test(line))
+				.map(parseHy2Link)
+				.filter(Boolean);
 
 			let base64Data;
 			try {
@@ -191,6 +207,8 @@ export default {
 			if (订阅格式 == 'base64' || token == fakeToken) {
 				return new Response(base64Data, { headers: responseHeaders });
 			} else if (订阅格式 == 'clash') {
+				// [今日修改 2026-12-13] Clash / Mihomo / Sparkle 订阅明确返回 text/yaml MIME 类型
+				responseHeaders["content-type"] = "text/yaml; charset=utf-8";
 				subConverterUrl = `${subProtocol}://${subConverter}/sub?target=clash&url=${encodeURIComponent(订阅转换URL)}&insert=false&config=${encodeURIComponent(subConfig)}&emoji=true&list=false&tfo=false&scv=true&fdn=false&sort=false&new_name=true`;
 			} else if (订阅格式 == 'singbox') {
 				subConverterUrl = `${subProtocol}://${subConverter}/sub?target=singbox&url=${encodeURIComponent(订阅转换URL)}&insert=false&config=${encodeURIComponent(subConfig)}&emoji=true&list=false&tfo=false&scv=true&fdn=false&sort=false&new_name=true`;
@@ -204,18 +222,159 @@ export default {
 			//console.log(订阅转换URL);
 			try {
 				const subConverterResponse = await fetch(subConverterUrl, { headers: { 'User-Agent': userAgentHeader } });//订阅转换
-				if (!subConverterResponse.ok) return new Response(base64Data, { headers: responseHeaders });
+				if (!subConverterResponse.ok) {
+					// [今日修改 2026-12-13] 转换后端返回非 200 时，若为 Clash 且存在 hy2 节点则兜底输出 YAML
+					if (订阅格式 == 'clash' && hy2Nodes.length > 0) {
+						return new Response(buildFallbackClashYaml(hy2Nodes), { headers: responseHeaders });
+					}
+					return new Response(base64Data, { headers: responseHeaders });
+				}
 				let subConverterContent = await subConverterResponse.text();
-				if (订阅格式 == 'clash') subConverterContent = await clashFix(subConverterContent);
+				if (订阅格式 == 'clash') {
+					subConverterContent = await clashFix(subConverterContent);
+					// [今日修改 2026-12-13] 将本地解析的 hysteria2 节点注入 Clash YAML
+					if (hy2Nodes.length > 0) {
+						subConverterContent = injectHy2IntoClashYaml(subConverterContent, hy2Nodes);
+					}
+				}
 				// 只有非浏览器订阅才会返回SUBNAME
 				if (!userAgent.includes('mozilla')) responseHeaders["Content-Disposition"] = `attachment; filename*=utf-8''${encodeURIComponent(FileName)}`;
 				return new Response(subConverterContent, { headers: responseHeaders });
 			} catch (error) {
+				// [今日修改 2026-12-13] 请求转换后端异常时，若为 Clash 且存在 hy2 节点则兜底输出 YAML
+				if (订阅格式 == 'clash' && hy2Nodes.length > 0) {
+					responseHeaders["content-type"] = "text/yaml; charset=utf-8";
+					return new Response(buildFallbackClashYaml(hy2Nodes), { headers: responseHeaders });
+				}
 				return new Response(base64Data, { headers: responseHeaders });
 			}
 		}
 	}
 };
+
+// [今日修改 2026-12-13] 新增：解析 hysteria2:// / hy2:// 分享链接为节点对象
+function parseHy2Link(rawLink) {
+	try {
+		const normalized = rawLink.trim().replace(/^hy2:\/\//i, 'hysteria2://');
+		const parsedUrl = new URL(normalized);
+		const params = parsedUrl.searchParams;
+
+		const server = parsedUrl.hostname;
+		const port = Number(parsedUrl.port || 443);
+		const password = decodeURIComponent(parsedUrl.username || '');
+		if (!server || !password || !Number.isFinite(port)) return null;
+
+		let name = `${server}:${port}`;
+		if (parsedUrl.hash && parsedUrl.hash.length > 1) {
+			const rawHash = parsedUrl.hash.slice(1);
+			try {
+				name = decodeURIComponent(rawHash) || name;
+			} catch (_) {
+				name = rawHash;
+			}
+		}
+
+		const insecureRaw = (params.get('insecure') || params.get('allowInsecure') || '').toLowerCase();
+		const skipCertVerify = insecureRaw === '1' || insecureRaw === 'true';
+
+		const sni = params.get('sni') || params.get('peer') || server;
+		const alpnRaw = params.get('alpn');
+		const alpn = alpnRaw
+			? alpnRaw.split(',').map(s => s.trim()).filter(Boolean)
+			: null;
+
+		const obfs = params.get('obfs') || '';
+		const obfsPassword = params.get('obfs-password') || '';
+		const ports = params.get('mport') || params.get('ports') || '';
+
+		return {
+			name,
+			type: 'hysteria2',
+			server,
+			port,
+			password,
+			sni,
+			skipCertVerify,
+			alpn,
+			obfs,
+			obfsPassword,
+			ports,
+		};
+	} catch (_) {
+		return null;
+	}
+}
+
+// [今日修改 2026-12-13] 新增：将单个 hysteria2 节点对象转为 Clash/Mihomo proxies 行
+function hy2ToClashProxy(node) {
+	const parts = [
+		`name: ${JSON.stringify(node.name)}`,
+		`type: hysteria2`,
+		`server: ${node.server}`,
+		`port: ${node.port}`,
+		`password: ${JSON.stringify(node.password)}`,
+		`sni: ${JSON.stringify(node.sni)}`,
+		`skip-cert-verify: ${node.skipCertVerify ? 'true' : 'false'}`,
+	];
+	if (node.ports) {
+		parts.push(`ports: ${JSON.stringify(node.ports)}`);
+	}
+	if (node.alpn && node.alpn.length > 0) {
+		parts.push(`alpn: [${node.alpn.map(a => JSON.stringify(a)).join(', ')}]`);
+	}
+	if (node.obfs) {
+		parts.push(`obfs: ${JSON.stringify(node.obfs)}`);
+		if (node.obfsPassword) {
+			parts.push(`obfs-password: ${JSON.stringify(node.obfsPassword)}`);
+		}
+	}
+	return `  - { ${parts.join(', ')} }`;
+}
+
+// [今日修改 2026-12-13] 新增：将 hysteria2 节点注入已有 Clash YAML 的 proxies 与策略组
+function injectHy2IntoClashYaml(yamlContent, hy2Nodes) {
+	if (!yamlContent || !yamlContent.includes('proxies:') || hy2Nodes.length === 0) {
+		return buildFallbackClashYaml(hy2Nodes);
+	}
+
+	const proxyLines = hy2Nodes.map(hy2ToClashProxy).join('\n');
+	const nameQuotes = hy2Nodes.map(n => JSON.stringify(n.name)).join(', ');
+
+	let updated = yamlContent.replace(/^(proxies:\s*\r?\n)/m, `$1${proxyLines}\n`);
+
+	updated = updated.replace(/^(\s*proxies:\s*\[)([^\]]*?)(\]\s*)$/gm, (match, prefix, inner, suffix) => {
+		const trimmedInner = inner.trim();
+		if (!trimmedInner) {
+			return `${prefix} ${nameQuotes} ${suffix}`;
+		}
+		return `${prefix}${inner}, ${nameQuotes}${suffix}`;
+	});
+
+	return updated;
+}
+
+// [今日修改 2026-12-13] 新增：当外部订阅转换不可用时生成基础 Mihomo/Clash 配置兜底
+function buildFallbackClashYaml(hy2Nodes) {
+	const proxyLines = hy2Nodes.map(hy2ToClashProxy).join('\n');
+	const inlineNames = hy2Nodes.map(n => JSON.stringify(n.name)).join(', ');
+	return `port: 7890
+socks-port: 7891
+allow-lan: false
+mode: rule
+log-level: info
+
+proxies:
+${proxyLines}
+
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [${inlineNames}]
+
+rules:
+  - MATCH,PROXY
+`;
+}
 
 async function ADD(envadd) {
 	var addtext = envadd.replace(/[	"'|\r\n]+/g, '\n').replace(/\n+/g, '\n');	// 替换为换行
